@@ -1,15 +1,110 @@
 # mini-ids
 
-Tiny signature-based intrusion detection for pcaps and live traffic.
+mini-ids is a foreground Linux CLI that says which programs start, which DNS
+names they look up, and where they connect. It watches and reports. It never
+blocks traffic.
 
-**Language:** Rust · **Interface:** CLI only · **Status:** planned
+## Run v0.1
 
-## MVP (v0.1)
-- Simple rule format (proto, ports, content match)
-- Read pcap or live interface, alert lines with the matching rule
-- Stretch goal; build after packet-sniffer
+Use Go 1.24 or newer on Linux. The build embeds the eBPF object. The live test
+uses Ubuntu's x86-64 Linux 7.0.0-44-generic kernel. Other kernels need BTF and
+the tracing hooks described below.
+
+From the repository root, run:
+
+```sh
+mkdir -p .build/work && GOTMPDIR="$PWD/.build/work" TMPDIR="$PWD/.build/work" CGO_ENABLED=0 go build -trimpath -o .build/mini-ids . && sudo ./.build/mini-ids
+```
+
+Start with `sudo` from your regular account. Loading the hooks needs
+`CAP_BPF` and `CAP_PERFMON`. After loading, mini-ids drops root and supplementary
+groups, checks every thread's credentials, and continues as your UID and GID.
+The pure-Go build lets it set `no_new_privs` on every thread. Press Ctrl+C to
+detach the hooks and see the number of events seen and missed.
+
+Use `--args` to include command arguments. Arguments can contain secrets.
+Use `--save FILE` to also write the lines to a new mode-0600 file owned by your
+account. By default output goes only to the terminal. mini-ids sends no
+telemetry and makes no network requests, including reverse lookups.
+
+### Five things to try
+
+Run these in a second terminal while mini-ids is watching. The last command
+deliberately asks a public DNS server for a public name and needs `dig`.
+
+| Command | What to look for |
+| --- | --- |
+| `/bin/true` | A short-lived program start |
+| `curl --noproxy '*' -I https://example.com` | A lookup if the app uses plain UDP DNS, followed by a TCP connection on port 443 |
+| `curl --noproxy '*' --connect-timeout 2 http://127.0.0.1:1/` | A refused TCP connection if the local port is closed |
+| `bash -c 'exec 3<>/dev/tcp/example.com/443'` | `shell-connects` from Bash itself |
+| `dig +time=2 +tries=1 @1.1.1.1 example.com` | `odd-dns` if that resolver is outside your configured DNS servers |
+
+Example output with sample data:
+
+```text
+20:14:02  ann ran curl (from bash)
+20:14:02  curl looked up github.com, got 140.82.112.3
+20:14:02  curl connected to github.com on port 443
+20:14:09  firefox opened UDP to likely www.example.com on port 443
+20:14:15  ann ran git (from zsh)
+20:14:16  ssh tried to connect to 192.0.2.10 on port 22 (no name seen), refused
+20:14:21  root ran apt (from sudo, started by ann)
+20:14:30  python3 in container 4a021b489623 connected to pypi.org on port 443
+20:14:41  curl looked up example.invalid, no such name
+20:15:03  ALERT shell-connects: bash (ann, pid 48213) connected to 203.0.113.50 on port 4444 (no name seen). Shells rarely do this themselves.
+```
 
 ## Rules
-- Small, single-purpose, works end to end before it grows.
-- Tests for the core logic. No telemetry.
-- Use only on systems you own or are authorized to test.
+
+| Rule | What it reports | Common benign trigger |
+| --- | --- | --- |
+| `shell-connects` | A shell itself connects or tries to connect beyond this machine | Bash scripts using `/dev/tcp` |
+| `temp-exec` | An executable or script runs from `/tmp`, `/var/tmp` or `/dev/shm` | Installers and test builds |
+| `no-file-exec` | A process runs from an in-memory or deleted executable | Tools that run binaries from memory |
+| `pipe-to-shell` | A downloader's stdout and a shell's stdin are the same pipe | Installer commands piped to a shell |
+| `odd-dns` | A process contacts a public DNS resolver outside the local configuration | `dig` with a custom resolver |
+
+The system resolver and the loopback stub at `127.0.0.53` are exempt from
+`odd-dns`. The watcher coalesces the stub's upstream reply with the client's
+lookup when it sees them together.
+
+## What it can see
+
+- Successful execs come from `sched_process_exec`. TCP outcomes come from
+  `inet_sock_set_state`. The watcher ties the outcome back to the program
+  that initiated the connection using the socket's cookie.
+- UDP lines come from the first successful send to a destination on a socket.
+  The same hooks see sends made with or without a prior UDP connect. A UDP
+  line indicates a send, with no handshake or confirmation of delivery.
+- DNS lines come from plain UDP port 53 replies read by a process. DNS over
+  TCP, encrypted DNS, `/etc/hosts`, and answers already in an application
+  cache can leave only a destination IP.
+- A name without a qualifier means this process received that name for the
+  IP and the watcher has seen only one candidate name. `likely` means
+  another process supplied it or more than one name matches. `no name seen`
+  means only the IP was available.
+- A browser process may serve many tabs and reuse connections. Container
+  labels come from recognizable cgroup IDs, and a rootless container's
+  network helper can report the same traffic again.
+- Capture starts when the watcher loads. The missed counter covers buffer
+  overflow, kernel hook skips, and unreadable events. Root can stop or evade
+  the watcher.
+
+## Tests
+
+```sh
+mkdir -p .build/work
+GOTMPDIR="$PWD/.build/work" TMPDIR="$PWD/.build/work" CGO_ENABLED=0 go test ./...
+```
+
+The tests cover DNS parsing, the output, the five rules, and TCP completions
+that run in another program's context. The optional integration test
+`test/vm/run.sh /path/to/vmlinuz` needs QEMU and static BusyBox on the host.
+It boots an isolated x86-64 guest with no NIC and checks real eBPF events,
+privilege drop, and overflow reporting without host root. The temporary
+execution cases run inside the guest.
+
+If you change the kernel probe, regenerate its embedded object with
+`internal/probe/bpf/build.sh` using Podman. The Go code is MIT licensed. The
+probe is dual-licensed under MIT or GPL-2.0-only for kernel helper access.

@@ -1,0 +1,3 @@
+# The compiler for probe.bpf.c, so nothing has to be installed on the host.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends clang llvm libbpf-dev && rm -rf /var/lib/apt/lists/*

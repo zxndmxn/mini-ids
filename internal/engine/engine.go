@@ -14,24 +14,35 @@ import (
 )
 
 const (
-	lookupHold   = 200 * time.Millisecond // wait for the second half (IPv6) of a lookup
-	helperHold   = time.Second            // give the local stub time to deliver its answer
-	lookupRepeat = 5 * time.Second        // same program, same name: one line
-	udpRepeat    = time.Minute            // same program, same UDP address: one line
-	nameLife     = time.Hour
-	pipeLife     = 10 * time.Minute
-	tcpLife      = 10 * time.Minute
-	maxNames     = 20000
-	maxTracked   = 20000
-	maxPending   = 200 // lookups waiting at once; every event looks through them
+	lookupHold = 200 * time.Millisecond // wait for the second half (IPv6) of a lookup
+	helperHold = time.Second            // give the local stub time to deliver its answer
+	udpRepeat  = time.Minute            // same program, same UDP address: one line
+	nameLife   = time.Hour
+	pipeLife   = 10 * time.Minute
+	tcpLife    = 10 * time.Minute
+	maxNames   = 20000
+	maxTracked = 20000
+	maxPending = 200 // lookups waiting at once; every event looks through them
 )
 
 // Line is one line of output.
 type Line struct {
-	Time  time.Time
-	Alert bool
-	Text  string
+	Time        time.Time
+	Alert       bool
+	Kind        LineKind
+	Text        string
+	UID         uint32
+	Destination netip.AddrPort
+	Answers     string
 }
+
+type LineKind uint8
+
+const (
+	ProgramStart LineKind = iota + 1
+	Connection
+	NameLookup
+)
 
 // Host answers questions about this machine.
 type Host struct {
@@ -54,14 +65,15 @@ type lookupState struct {
 	proc  Proc
 	name  string
 	typ   uint16
+	pair  bool
 	rcode int
 	addrs []netip.Addr
 	at    time.Time
 }
 
 type printedLookup struct {
-	at      time.Time
-	hadAddr bool
+	at  time.Time
+	typ uint16
 }
 
 type udpKey struct {
@@ -169,7 +181,7 @@ func (e *Engine) Tick(now time.Time) {
 	}
 	e.lastTidy = now
 	for k, v := range e.printed {
-		if now.Sub(v.at) > lookupRepeat {
+		if now.Sub(v.at) > lookupHold {
 			delete(e.printed, k)
 		}
 	}
@@ -205,10 +217,6 @@ func forget[K comparable](m map[K]time.Time, now time.Time, life time.Duration) 
 	}
 }
 
-func (e *Engine) say(now time.Time, format string, args ...any) {
-	e.out(Line{Time: now, Text: fmt.Sprintf(format, args...)})
-}
-
 func (e *Engine) alert(now time.Time, rule, format string, args ...any) {
 	e.out(Line{Time: now, Alert: true, Text: "ALERT " + rule + ": " + fmt.Sprintf(format, args...)})
 }
@@ -232,7 +240,7 @@ func (e *Engine) exec(now time.Time, ev Exec) {
 		what += " (" + strings.Join(notes, ", ") + ")"
 	}
 	if !e.execAlerts(now, ev, what) {
-		e.say(now, "%s", what)
+		e.out(Line{Time: now, Kind: ProgramStart, Text: what, UID: ev.Proc.UID})
 	}
 	e.pipeToShell(now, ev)
 }
@@ -263,7 +271,8 @@ func (e *Engine) tcpEnd(now time.Time, ev TCPEnd) {
 	if known && isShell(start.proc) && !e.local(ev.Dest.Addr()) {
 		e.shellConnects(now, start.proc, verb+where+how)
 	} else {
-		e.say(now, "%s %s%s%s", who, verb, where, how)
+		e.out(Line{Time: now, Kind: Connection, Text: who + " " + verb + where + how,
+			UID: start.proc.UID, Destination: ev.Dest})
 	}
 	if known && (ev.Dest.Port() == 53 || ev.Dest.Port() == 853) {
 		e.checkDNSServer(now, start.proc, ev.Dest.Addr())
@@ -291,16 +300,20 @@ func (e *Engine) udpSend(now time.Time, ev UDPSend) {
 	}
 	e.flushLookups(now, func(l *lookupState) bool { return l.proc.ID == ev.Proc.ID })
 	key := udpKey{ev.Proc.ID, ev.Dest}
-	if at, ok := e.udp[key]; ok && now.Sub(at) < udpRepeat {
-		return
+	at, seen := e.udp[key]
+	repeat := seen && now.Sub(at) < udpRepeat
+	if !repeat {
+		e.udp[key] = now
 	}
-	e.udp[key] = now
 	where := e.where(now, ev.Proc, ev.Dest)
 	if isShell(ev.Proc) && !e.local(ev.Dest.Addr()) {
-		e.shellConnects(now, ev.Proc, "opened UDP to "+where)
+		if !repeat {
+			e.shellConnects(now, ev.Proc, "opened UDP to "+where)
+		}
 		return
 	}
-	e.say(now, "%s opened UDP to %s", progName(ev.Proc), where)
+	e.out(Line{Time: now, Kind: Connection, Text: progName(ev.Proc) + " opened UDP to " + where,
+		UID: ev.Proc.UID, Destination: ev.Dest})
 }
 
 func (e *Engine) lookup(now time.Time, ev Lookup) {
@@ -324,16 +337,22 @@ func (e *Engine) lookup(now time.Time, ev Lookup) {
 	}
 	key := lookupKey{ev.Proc.ID, a.Name}
 	l := e.pending[key]
+	if l != nil && (l.pair || !addressPair(l.typ, a.Type)) {
+		e.emitLookup(now, key, l)
+		l = nil
+	}
 	if l == nil {
-		// Nothing new since the printed line? Then no second line. But when it
-		// said "no address" and now there is one, say so.
-		done, ok := e.printed[key]
-		if ok && now.Sub(done.at) <= lookupRepeat && (done.hadAddr || len(a.Addrs) == 0) {
+		// An empty reply for the other family can follow a TCP start that
+		// already flushed the first answer.
+		done := e.printed[key]
+		if a.Rcode == dns.RcodeOK && len(a.Addrs) == 0 && addressPair(done.typ, a.Type) && now.Sub(done.at) <= lookupHold {
+			delete(e.printed, key)
 			return
 		}
 		e.pending[key] = &lookupState{proc: ev.Proc, name: a.Name, typ: a.Type, rcode: a.Rcode, addrs: a.Addrs, at: now}
 		return
 	}
+	l.pair = true
 	l.addrs = append(l.addrs, a.Addrs...)
 	if a.Rcode == dns.RcodeOK {
 		l.rcode = dns.RcodeOK
@@ -343,17 +362,31 @@ func (e *Engine) lookup(now time.Time, ev Lookup) {
 	}
 }
 
+func addressPair(first, second uint16) bool {
+	return first == dns.TypeA && second == dns.TypeAAAA || first == dns.TypeAAAA && second == dns.TypeA
+}
+
 func (e *Engine) flushLookups(now time.Time, ready func(*lookupState) bool) {
 	for k, l := range e.pending {
-		if !ready(l) {
-			continue
+		if ready(l) {
+			e.emitLookup(now, k, l)
 		}
-		delete(e.pending, k)
-		e.printed[k] = printedLookup{now, len(l.addrs) > 0}
-		e.say(l.at, "%s looked up %s, %s", progName(l.proc), l.name, l.result())
 	}
 }
 
+func (e *Engine) emitLookup(now time.Time, key lookupKey, l *lookupState) {
+	delete(e.pending, key)
+	delete(e.printed, key)
+	if !l.pair && len(l.addrs) > 0 {
+		e.printed[key] = printedLookup{now, l.typ}
+	}
+	var answers string
+	if len(l.addrs) > 1 {
+		answers = fmt.Sprint(l.addrs)
+	}
+	e.out(Line{Time: l.at, Kind: NameLookup, UID: l.proc.UID, Answers: answers,
+		Text: fmt.Sprintf("%s looked up %s, %s", progName(l.proc), l.name, l.result())})
+}
 func (e *Engine) resolver(p Proc) bool {
 	_, known := e.servers[p.ID]
 	return known || e.systemResolver(p)

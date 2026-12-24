@@ -17,13 +17,14 @@ import (
 	"github.com/zxndmxn/mini-ids/internal/probe"
 )
 
-var version = "v0.1.0"
+var version = "v0.1.1"
 
-const usage = `Usage: sudo mini-ids [--args] [--save FILE] [--no-color]
+const usage = `Usage: sudo mini-ids [--all] [--args] [--save FILE] [--no-color]
 
-Says which programs start, which names they look up and where they connect.
+Shows alerts immediately. Lookups and connections are grouped over five seconds.
 It needs root to start, then runs as you. Ctrl+C stops it.
 
+  --all        also show program starts, with repeats grouped.
   --args       also show what programs were given on their command line.
                This can include passwords.
   --save FILE  also write the lines to a new file. Nothing is saved otherwise.
@@ -38,6 +39,7 @@ func main() { os.Exit(run()) }
 func run() int {
 	fs := flag.NewFlagSet("mini-ids", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	all := fs.Bool("all", false, "")
 	args := fs.Bool("args", false, "")
 	save := fs.String("save", "", "")
 	noColor := fs.Bool("no-color", false, "")
@@ -58,14 +60,14 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "mini-ids: unexpected %q\n\n%s", fs.Arg(0), usage)
 		return 2
 	}
-	if err := watch(*args, *save, !*noColor && colourOK()); err != nil {
+	if err := watch(*all, *args, *save, !*noColor && colourOK()); err != nil {
 		fmt.Fprintln(os.Stderr, "mini-ids:", err)
 		return 2
 	}
 	return 0
 }
 
-func watch(args bool, save string, colour bool) error {
+func watch(all, args bool, save string, colour bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("it needs root to load its hooks. Start it with sudo; it gives root up right after")
 	}
@@ -98,13 +100,15 @@ func watch(args bool, save string, colour bool) error {
 	host := newHost()
 	fmt.Fprintf(os.Stderr, "Watching. Root is gone: now running as %s with no privileges. Ctrl+C stops.\n", host.User(uint32(uid)))
 
-	eng := engine.New(host, w.line)
+	v := newView(all, w.line)
+	eng := engine.New(host, v.line)
 	var seen, told uint64
 	nextCheck := time.Now().Add(time.Second)
 	for {
 		select {
 		case <-stop:
 			eng.Finish(time.Now())
+			v.flush()
 			missed, err := p.Missed()
 			if err != nil {
 				return err
@@ -118,6 +122,7 @@ func watch(args bool, save string, colour bool) error {
 			return err
 		}
 		now := time.Now()
+		v.tick(now)
 		if ev != nil {
 			seen++
 			eng.Handle(now, ev)

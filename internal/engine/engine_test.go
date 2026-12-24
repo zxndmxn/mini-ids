@@ -71,10 +71,12 @@ func end(running Proc, cookie uint64, dest string) TCPEnd {
 
 func TestStory(t *testing.T) {
 	curl := prog(10, "curl")
+	noIPv6 := ans(curl, "github.com")
+	noIPv6.Answer.Type = dns.TypeAAAA
 	newRig(t).do(
 		Exec{Proc: curl, Filename: "/usr/bin/curl", Path: "/usr/bin/curl"},
 		ans(curl, "github.com", "140.82.112.3"),
-		ans(curl, "github.com"), // the IPv6 half: no address
+		noIPv6,
 		start(curl, 1, "140.82.112.3:443"),
 		end(curl, 1, "140.82.112.3:443"),
 	).want(
@@ -144,6 +146,7 @@ func TestLocalHelper(t *testing.T) {
 	client := ans(curl, "github.com", "140.82.112.3")
 	client.Server = ip("127.0.0.53")
 	clientAAAA := ans(curl, "github.com")
+	clientAAAA.Answer.Type = dns.TypeAAAA
 	clientAAAA.Server = client.Server
 	r := newRig(t).do(
 		UDPSend{curl, at("127.0.0.53:53")},
@@ -181,6 +184,7 @@ func TestUDP(t *testing.T) {
 		UDPSend{p, at("198.51.100.7:443")}, UDPSend{p, at("198.51.100.7:443")},
 		UDPSend{p, at("127.0.0.1:5000")}, UDPSend{p, at("192.0.2.1:5000")}, UDPSend{p, at("239.255.255.250:1900")},
 	).want(
+		"firefox opened UDP to 198.51.100.7 on port 443 (no name seen)",
 		"firefox opened UDP to 198.51.100.7 on port 443 (no name seen)",
 		"firefox opened UDP to this machine on port 5000",
 		"firefox opened UDP to this machine on port 5000",

@@ -4,7 +4,7 @@ mini-ids is a foreground Linux CLI that says which programs start, which DNS
 names they look up, and where they connect. It watches and reports. It never
 blocks traffic.
 
-## Run v0.1
+## Run v0.1.1
 
 Use Go 1.24 or newer on Linux. The build embeds the eBPF object. The live test
 uses Ubuntu's x86-64 Linux 7.0.0-44-generic kernel. Other kernels need BTF and
@@ -20,12 +20,21 @@ Start with `sudo` from your regular account. Loading the hooks needs
 `CAP_BPF` and `CAP_PERFMON`. After loading, mini-ids drops root and supplementary
 groups, checks every thread's credentials, and continues as your UID and GID.
 The pure-Go build lets it set `no_new_privs` on every thread. Press Ctrl+C to
-detach the hooks and see the number of events seen and missed.
+flush the last batch, detach the hooks, and see the number of events seen and
+missed.
 
-Use `--args` to include command arguments. Arguments can contain secrets.
-Use `--save FILE` to also write the lines to a new mode-0600 file owned by your
-account. By default output goes only to the terminal. mini-ids sends no
-telemetry and makes no network requests, including reverse lookups.
+The default view shows alerts immediately and groups ordinary connections and
+DNS lookups into five-second batches. Within a batch, equivalent lines appear
+once with `[xN]` showing their total count. A batch with 4,096 distinct lines
+flushes early when another distinct line arrives. Use `--all` to include plain
+program starts in the same batches. Alerts and missed-event notices always
+appear immediately.
+
+Use `--all --args` to include command arguments in program starts. `--args`
+can also include arguments in execution alerts. Arguments can contain secrets.
+Use `--save FILE` to write the same view to a new mode-0600 file owned by your
+account. By default output goes only to the terminal. mini-ids sends no telemetry
+and makes no network requests, including reverse lookups.
 
 ### Five things to try
 
@@ -34,7 +43,7 @@ deliberately asks a public DNS server for a public name and needs `dig`.
 
 | Command | What to look for |
 | --- | --- |
-| `/bin/true` | A short-lived program start |
+| `/bin/true` | A short-lived program start when watching with `--all` |
 | `curl --noproxy '*' -I https://example.com` | A lookup if the app uses plain UDP DNS, followed by a TCP connection on port 443 |
 | `curl --noproxy '*' --connect-timeout 2 http://127.0.0.1:1/` | A refused TCP connection if the local port is closed |
 | `bash -c 'exec 3<>/dev/tcp/example.com/443'` | `shell-connects` from Bash itself |
@@ -43,13 +52,10 @@ deliberately asks a public DNS server for a public name and needs `dig`.
 Example output with sample data:
 
 ```text
-20:14:02  ann ran curl (from bash)
 20:14:02  curl looked up github.com, got 140.82.112.3
-20:14:02  curl connected to github.com on port 443
+20:14:02  curl connected to github.com on port 443 [x8]
 20:14:09  firefox opened UDP to likely www.example.com on port 443
-20:14:15  ann ran git (from zsh)
 20:14:16  ssh tried to connect to 192.0.2.10 on port 22 (no name seen), refused
-20:14:21  root ran apt (from sudo, started by ann)
 20:14:30  python3 in container 4a021b489623 connected to pypi.org on port 443
 20:14:41  curl looked up example.invalid, no such name
 20:15:03  ALERT shell-connects: bash (ann, pid 48213) connected to 203.0.113.50 on port 4444 (no name seen). Shells rarely do this themselves.
@@ -97,6 +103,17 @@ lookup when it sees them together.
 mkdir -p .build/work
 GOTMPDIR="$PWD/.build/work" TMPDIR="$PWD/.build/work" CGO_ENABLED=0 go test ./...
 ```
+
+Replay a synthetic busy minute with `go test -v -run '^TestBusyMinute$' .`
+using the same environment as above. The fixture includes 2,828 events,
+including 1,200 `sudo` starts and 1,200 `stat` starts. It produced 2,539 lines
+on v0.1.0, 42 lines in the v0.1.1 default view, and 68 lines with `--all`.
+All six alerts appeared in both versions, including two identical alerts.
+
+| View | Sample lines |
+| --- | --- |
+| v0.1.0 | `demo ran sudo (from sh)` and `demo ran stat (from sudo)`, over and over |
+| v0.1.1 | `curl looked up api.example, got 192.0.2.80 [x5]` and `curl connected to api.example on port 443 [x10]` |
 
 The tests cover DNS parsing, the output, the five rules, and TCP completions
 that run in another program's context. The optional integration test

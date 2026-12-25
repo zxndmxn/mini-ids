@@ -13,7 +13,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
-	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 )
 
 // Compiled from bpf/probe.bpf.c by bpf/build.sh.
@@ -32,6 +32,14 @@ type Probe struct {
 // Open loads the hooks. It needs CAP_BPF and CAP_PERFMON; everything after it
 // does not.
 func Open(withArgs bool) (*Probe, error) {
+	var system unix.Utsname
+	if err := unix.Uname(&system); err != nil {
+		return nil, fmt.Errorf("reading the kernel version: %w", err)
+	}
+	release := unix.ByteSliceToString(system.Release[:])
+	if err := checkKernelRelease(release); err != nil {
+		return nil, err
+	}
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
 	if err != nil {
 		return nil, err
@@ -41,10 +49,12 @@ func Open(withArgs bool) (*Probe, error) {
 			return nil, err
 		}
 	}
-	_ = rlimit.RemoveMemlock() // only matters before kernel 5.11
 	p := &Probe{}
 	if p.coll, err = ebpf.NewCollection(spec); err != nil {
-		return nil, fmt.Errorf("loading into the kernel: %w", err)
+		if errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("Linux %s refused to load the tracing programs. Run with sudo on the host and check whether kernel lockdown or a container policy blocks BPF: %w", release, err)
+		}
+		return nil, fmt.Errorf("Linux %s could not load the tracing programs. mini-ids needs kernel BTF (type information) and BPF tracing support: %w", release, err)
 	}
 	if p.reader, err = ringbuf.NewReader(p.coll.Maps["events"]); err != nil {
 		p.Close()
@@ -54,7 +64,7 @@ func Open(withArgs bool) (*Probe, error) {
 		l, err := link.AttachTracing(link.TracingOptions{Program: prog})
 		if err != nil {
 			p.Close()
-			return nil, fmt.Errorf("attaching %s: %w", name, err)
+			return nil, fmt.Errorf("Linux %s could not attach the %s tracing hook. Check that the kernel provides the hook and allows BPF tracing: %w", release, name, err)
 		}
 		p.links = append(p.links, l)
 	}
@@ -63,6 +73,14 @@ func Open(withArgs bool) (*Probe, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+func checkKernelRelease(release string) error {
+	var major, minor int
+	if n, _ := fmt.Sscanf(release, "%d.%d", &major, &minor); n == 2 && (major < 5 || major == 5 && minor < 17) {
+		return fmt.Errorf("Linux %s is too old. mini-ids needs Linux 5.17 or newer for the BPF helper that reads executable paths", release)
+	}
+	return nil
 }
 
 // Next waits up to d for one event. It returns nil, nil when there was none,
@@ -75,12 +93,39 @@ func (p *Probe) Next(d time.Duration) (any, error) {
 		}
 		return nil, err
 	}
+	return p.decodeSample(), nil
+}
+
+func (p *Probe) decodeSample() any {
 	ev, err := decode(p.rec.RawSample)
 	if err != nil {
 		p.unreadable++
-		return nil, nil
 	}
-	return ev, nil
+	return ev
+}
+
+// Stop detaches the producers and hands off any remaining records before the
+// final counters are read.
+func (p *Probe) Stop(consume func(any)) error {
+	if err := p.detach(); err != nil {
+		return fmt.Errorf("detaching the tracing hooks: %w", err)
+	}
+	p.reader.SetDeadline(time.Time{})
+	if err := p.reader.Flush(); err != nil {
+		return err
+	}
+	for {
+		err := p.reader.ReadInto(&p.rec)
+		if errors.Is(err, ringbuf.ErrFlushed) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if ev := p.decodeSample(); ev != nil {
+			consume(ev)
+		}
+	}
 }
 
 // Missed is the number of events that happened but could not be shown: the
@@ -101,10 +146,17 @@ func (p *Probe) Missed() (uint64, error) {
 	return total + p.unreadable, nil
 }
 
-func (p *Probe) Close() {
+func (p *Probe) detach() error {
+	var err error
 	for _, l := range p.links {
-		l.Close()
+		err = errors.Join(err, l.Close())
 	}
+	p.links = nil
+	return err
+}
+
+func (p *Probe) Close() {
+	_ = p.detach()
 	if p.reader != nil {
 		p.reader.Close()
 	}

@@ -17,7 +17,7 @@ import (
 	"github.com/zxndmxn/mini-ids/internal/probe"
 )
 
-var version = "v0.1.1"
+var version = "v0.1.2"
 
 const usage = `Usage: sudo mini-ids [--all] [--args] [--save FILE] [--no-color]
 
@@ -77,6 +77,7 @@ func watch(all, args bool, save string, colour bool) error {
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(stop)
 
 	p, err := probe.Open(args)
 	if err != nil {
@@ -107,6 +108,14 @@ func watch(all, args bool, save string, colour bool) error {
 	for {
 		select {
 		case <-stop:
+			if err := p.Stop(func(ev any) {
+				now := time.Now()
+				v.tick(now)
+				seen++
+				eng.Handle(now, ev)
+			}); err != nil {
+				return fmt.Errorf("finishing capture: %w", err)
+			}
 			eng.Finish(time.Now())
 			v.flush()
 			missed, err := p.Missed()

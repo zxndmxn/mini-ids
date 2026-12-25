@@ -170,6 +170,9 @@ func (e *Engine) Tick(now time.Time) {
 	if len(e.oddDNS) > maxTracked {
 		clear(e.oddDNS)
 	}
+	if len(e.piped) > maxTracked {
+		clear(e.piped)
+	}
 	if len(e.servers) > maxTracked {
 		clear(e.servers)
 	}

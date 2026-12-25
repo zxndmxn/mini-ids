@@ -13,6 +13,19 @@ import (
 	"github.com/zxndmxn/mini-ids/internal/engine"
 )
 
+func TestKernelRelease(t *testing.T) {
+	for _, version := range []string{"4.19.0", "5.15.0-generic", "5.16.20"} {
+		if err := checkKernelRelease(version); err == nil || !strings.Contains(err.Error(), "needs Linux 5.17 or newer") {
+			t.Errorf("%s: %v", version, err)
+		}
+	}
+	for _, version := range []string{"5.17.0", "6.14.0-generic", "7.0.0-generic"} {
+		if err := checkKernelRelease(version); err != nil {
+			t.Errorf("%s: %v", version, err)
+		}
+	}
+}
+
 // The C and Go sides must agree on every byte.
 func TestLayout(t *testing.T) {
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -9,8 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zxndmxn/mini-ids/internal/dns"
 	"github.com/zxndmxn/mini-ids/internal/engine"
 )
+
+const maxCachedUsers = 4096
+const maxResolverConfig = 64 << 10
 
 // newHost answers the engine's questions from local files and interfaces. It
 // never asks the network.
@@ -25,7 +30,10 @@ func newHost() engine.Host {
 			}
 			n := fmt.Sprintf("uid %d", uid)
 			if u, err := user.LookupId(fmt.Sprint(uid)); err == nil {
-				n = u.Username
+				n = dns.Clean(u.Username)
+			}
+			if len(users) == maxCachedUsers {
+				clear(users)
 			}
 			users[uid] = n
 			return n
@@ -45,13 +53,22 @@ func newHost() engine.Host {
 		DNSServers: func() []netip.Addr {
 			var all []netip.Addr
 			for _, f := range []string{"/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"} {
-				if b, err := os.ReadFile(f); err == nil {
+				if b, err := readResolverConfig(f); err == nil {
 					all = append(all, nameservers(string(b))...)
 				}
 			}
 			return all
 		},
 	}
+}
+
+func readResolverConfig(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxResolverConfig))
 }
 
 func nameservers(conf string) []netip.Addr {

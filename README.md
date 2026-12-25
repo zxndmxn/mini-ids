@@ -1,18 +1,20 @@
 # mini-ids
 
 mini-ids is a foreground Linux CLI that says which programs start, which DNS
-names they look up, and where they connect. It watches and reports. It never
-blocks traffic.
+names they look up, and where they connect. It only watches and reports. It
+never blocks traffic. Start it with `sudo` from your regular account.
 
-## Run v0.1.1
+## Build and run v0.1.2
 
-Use Go 1.24 or newer on Linux. The build embeds the eBPF object. The live test
-uses Ubuntu's x86-64 Linux 7.0.0-44-generic kernel. Other kernels need BTF and
-the tracing hooks described below.
-
-From the repository root, run:
+You need Git, Go 1.26.12 or newer, and x86-64 Linux. The build embeds the eBPF
+object and needs no C compiler. The runtime needs Linux 5.17 or newer with
+kernel BTF and the BPF tracing hooks listed below. The full capture test has
+passed on Ubuntu's 6.14 and 7.0 kernels. Kernel lockdown and container BPF
+policies can prevent startup even on a recent kernel.
 
 ```sh
+git clone https://github.com/zxndmxn/mini-ids.git
+cd mini-ids
 mkdir -p .build/work && GOTMPDIR="$PWD/.build/work" TMPDIR="$PWD/.build/work" CGO_ENABLED=0 go build -trimpath -o .build/mini-ids . && sudo ./.build/mini-ids
 ```
 
@@ -20,8 +22,9 @@ Start with `sudo` from your regular account. Loading the hooks needs
 `CAP_BPF` and `CAP_PERFMON`. After loading, mini-ids drops root and supplementary
 groups, checks every thread's credentials, and continues as your UID and GID.
 The pure-Go build lets it set `no_new_privs` on every thread. Press Ctrl+C to
-flush the last batch, detach the hooks, and see the number of events seen and
-missed.
+detach the hooks, read the remaining events, and see the number of events seen
+and missed. Help, version, and normal shutdown exit with code 0. Startup or
+runtime errors exit with code 2.
 
 The default view shows alerts immediately and groups ordinary connections and
 DNS lookups into five-second batches. Within a batch, equivalent lines appear
@@ -38,8 +41,10 @@ and makes no network requests, including reverse lookups.
 
 ### Five things to try
 
-Run these in a second terminal while mini-ids is watching. The last command
-deliberately asks a public DNS server for a public name and needs `dig`.
+Run these in a second terminal while mini-ids is watching. For a quick offline
+check, use the loopback `curl` command. With port 1 closed, a refused
+connection should appear within five seconds. The last command deliberately
+asks a public DNS server for a public name and needs `dig`.
 
 | Command | What to look for |
 | --- | --- |
@@ -75,14 +80,15 @@ The system resolver and the loopback stub at `127.0.0.53` are exempt from
 `odd-dns`. The watcher coalesces the stub's upstream reply with the client's
 lookup when it sees them together.
 
-## What it can see
+## What it sees and misses
 
 - Successful execs come from `sched_process_exec`. TCP outcomes come from
   `inet_sock_set_state`. The watcher ties the outcome back to the program
   that initiated the connection using the socket's cookie.
 - UDP lines come from the first successful send to a destination on a socket.
   The same hooks see sends made with or without a prior UDP connect. A UDP
-  line indicates a send, with no handshake or confirmation of delivery.
+  line indicates a send, with no handshake or confirmation of delivery. Later
+  packets on an active socket may produce no new line.
 - DNS lines come from plain UDP port 53 replies read by a process. DNS over
   TCP, encrypted DNS, `/etc/hosts`, and answers already in an application
   cache can leave only a destination IP.
@@ -96,6 +102,8 @@ lookup when it sees them together.
 - Capture starts when the watcher loads. The missed counter covers buffer
   overflow, kernel hook skips, and unreadable events. Root can stop or evade
   the watcher.
+- The watcher does not inspect application payloads or see past activity.
+  Connection names come from recent DNS replies and can become stale.
 
 ## Tests
 

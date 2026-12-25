@@ -1,9 +1,32 @@
 package dns
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
+
+func TestParseKeepsOnlyAddressesForTheQuestion(t *testing.T) {
+	alias := []byte("\x05alias\x00")
+	address := rr(TypeA, 192, 0, 2, 10)
+	unrelated := append([]byte("\x05other\x00"), address[2:]...)
+	canonical := append(append([]byte{}, alias...), address[2:]...)
+	a, err := Parse(msg(0, TypeA, unrelated, canonical, rr(TypeCNAME, alias...)))
+	if err != nil || len(a.Addrs) != 1 || a.Addrs[0].String() != "192.0.2.10" {
+		t.Fatalf("%+v %v", a, err)
+	}
+}
+
+func TestParseHostileInput(t *testing.T) {
+	for _, b := range [][]byte{
+		bytes.Repeat([]byte{0xff}, 1<<20),
+		append([]byte{0xef, 0xbb, 0xbf}, msg(0, TypeA)...),
+	} {
+		if _, err := Parse(b); err == nil {
+			t.Fatal("accepted a non-DNS packet")
+		}
+	}
+}
 
 func msg(rcode byte, typ uint16, answers ...[]byte) []byte {
 	b := []byte{0, 1, 0x81, 0x80 | rcode, 0, 1, 0, byte(len(answers)), 0, 0, 0, 0}

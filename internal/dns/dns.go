@@ -20,6 +20,8 @@ const (
 
 	RcodeOK       = 0
 	RcodeNXDomain = 3
+	maxMessage    = 1232 // the capture limit, including the DNS header
+	classIN       = 1
 )
 
 // Answer is one DNS response.
@@ -40,6 +42,7 @@ var (
 // question still gives the name and the addresses that did fit.
 func Parse(b []byte) (Answer, error) {
 	var a Answer
+	b = b[:min(len(b), maxMessage)]
 	if len(b) < 12 {
 		return a, errShort
 	}
@@ -57,23 +60,52 @@ func Parse(b []byte) (Answer, error) {
 	}
 	a.Name = name
 	a.Type = binary.BigEndian.Uint16(b[off:])
+	if a.Rcode != RcodeOK || binary.BigEndian.Uint16(b[off+2:]) != classIN {
+		return a, nil
+	}
 	off += 4
+	type addressRecord struct {
+		owner string
+		ip    netip.Addr
+	}
+	var addresses []addressRecord
+	aliases := make(map[string]string)
 	for n := binary.BigEndian.Uint16(b[6:]); n > 0; n-- {
-		_, next, err := readName(b, off)
+		owner, next, err := readName(b, off)
 		if err != nil || next+10 > len(b) {
 			break
 		}
 		typ := binary.BigEndian.Uint16(b[next:])
+		class := binary.BigEndian.Uint16(b[next+2:])
 		size := int(binary.BigEndian.Uint16(b[next+8:]))
 		data := next + 10
 		if data+size > len(b) {
 			break
 		}
-		if typ == TypeA && size == 4 || typ == TypeAAAA && size == 16 {
-			ip, _ := netip.AddrFromSlice(b[data : data+size])
-			a.Addrs = append(a.Addrs, ip.Unmap())
-		}
 		off = data + size
+		if class != classIN {
+			continue
+		}
+		switch {
+		case typ == TypeA && size == 4, typ == TypeAAAA && size == 16:
+			ip, _ := netip.AddrFromSlice(b[data : data+size])
+			addresses = append(addresses, addressRecord{owner, ip.Unmap()})
+		case typ == TypeCNAME:
+			if target, end, err := readName(b, data); err == nil && end == off {
+				aliases[owner] = target
+			}
+		}
+	}
+	// An address belongs to the question only if its owner is the queried
+	// name or part of that name's CNAME chain.
+	owners := map[string]bool{name: true}
+	for target := aliases[name]; target != "" && !owners[target]; target = aliases[target] {
+		owners[target] = true
+	}
+	for _, rr := range addresses {
+		if owners[rr.owner] {
+			a.Addrs = append(a.Addrs, rr.ip)
+		}
 	}
 	return a, nil
 }
